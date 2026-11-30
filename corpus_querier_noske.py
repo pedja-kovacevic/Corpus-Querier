@@ -16,6 +16,12 @@ import pandas as pd
 import requests
 
 from app_identity import APP_VERSION, PeckingBird, apply_window_icon
+from concordance_sampling import (
+    ACCEPTED_STATUSES,
+    SamplingSettings,
+    normalize_lines,
+    ordered_candidates,
+)
 from run_control import (
     AUTOMATIC_PAUSE_SECONDS,
     CONSECUTIVE_FAILURE_LIMIT,
@@ -44,6 +50,7 @@ OUTPUT_MODES = {
     "Forms only": "forms",
     "Forms with frequencies": "forms_frequencies",
     "Total + forms with frequencies": "total_forms_frequencies",
+    "Concordance sample": "concordance",
 }
 
 ctk.set_appearance_mode("dark")
@@ -127,6 +134,13 @@ class JobConfig:
     rate_limit_history_path: Path | None = None
     rate_limit_key: str = ""
     allow_rate_limit_override: bool = False
+    input_selection: str = "all"
+    target_items: int | None = None
+    random_seed: int = 1
+    lines_per_item: int = 1
+    minimum_hits: int = 1
+    sparse_policy: str = "keep"
+    context_size: int = 40
 
 
 @dataclass
@@ -144,6 +158,13 @@ class QueryTask:
     cql: str
     input_value: str = ""
     template: str = ""
+    source_values: list[object] | None = None
+
+
+@dataclass
+class ConcordanceResult:
+    lines: list[dict]
+    duration: float
 
 
 class QueryError(RuntimeError):
@@ -181,6 +202,7 @@ class QueryWorker(threading.Thread):
             self.session.headers["Authorization"] = f"Bearer {config.api_key}"
         self.query_records: list[dict] = []
         self.form_records: list[dict] = []
+        self.concordance_records: list[dict] = []
         self.run_started_at = datetime.now().astimezone()
         history_key = config.rate_limit_key or (
             f"{config.provider_name}:"
@@ -383,7 +405,9 @@ class QueryWorker(threading.Thread):
     def fetch_result(self, cql: str) -> QueryResult:
         """Run all attempts and return the requested total and/or word forms."""
 
-        needs_forms = self.config.output_mode != "total"
+        needs_forms = self.config.output_mode in {
+            "forms", "forms_frequencies", "total_forms_frequencies"
+        }
         params = {
             "corpname": self.config.corpus,
             "q": f"q{cql}",
@@ -405,7 +429,7 @@ class QueryWorker(threading.Thread):
         else:
             params.update({"pagesize": 1, "ctxattrs": "word,tag"})
 
-        if self.config.synchronous:
+        if self.config.synchronous or self.config.output_mode == "concordance":
             # Current Sketch Engine uses ``asyn``. Keeping this provider-specific
             # avoids changing the established NoSketch Engine behaviour.
             params["asyn"] = 0
@@ -501,6 +525,51 @@ class QueryWorker(threading.Thread):
         )
         return QueryResult(total_hits, forms, successful_attempts, duration)
 
+    def fetch_concordance(self, cql: str, requested: int) -> ConcordanceResult:
+        """Return one successful server-side random sample; retry failures only."""
+        params: list[tuple[str, object]] = [
+            ("corpname", self.config.corpus), ("q", f"q{cql}"),
+            ("q", f"r{requested}"), ("pagesize", requested),
+            ("fromp", 1), ("format", "json"),
+            ("ctxattrs", "word,lemma,tag"),
+            ("ctxsize", self.config.context_size),
+        ]
+        if self.config.synchronous or self.config.output_mode == "concordance":
+            params.append(("asyn", 0))
+        last_error: Exception | None = None
+        started = time.monotonic()
+        for attempt in range(1, self.config.attempts + 1):
+            self._require_running()
+            self.log(f"Sample attempt {attempt}/{self.config.attempts}")
+            try:
+                self._wait_for_rate_capacity()
+                self.rate_limiter.record_request()
+                response = self.session.get(
+                    self.config.view_url, params=params,
+                    timeout=self.config.timeout,
+                )
+                if response.status_code in {401, 403}:
+                    raise QueryError("Authentication failed or corpus access was denied.")
+                if response.status_code == 429:
+                    raise QueryError("Rate limit reached (HTTP 429).")
+                response.raise_for_status()
+                data = response.json()
+                if data.get("error"):
+                    raise QueryError(str(data["error"]))
+                try:
+                    lines = normalize_lines(data, requested)
+                except ValueError as error:
+                    raise QueryError(str(error)) from error
+                return ConcordanceResult(lines, time.monotonic() - started)
+            except InterruptedError:
+                raise
+            except Exception as error:
+                last_error = error
+                self.log(f"Sample error: {error}")
+                if attempt < self.config.attempts:
+                    self._wait(1)
+        raise QueryError(str(last_error or "Concordance sampling failed."))
+
     def load_job(self) -> tuple[pd.DataFrame, list[QueryTask]]:
         cfg = self.config
         if cfg.mode == "existing":
@@ -522,18 +591,26 @@ class QueryWorker(threading.Thread):
                     if not cql.startswith("["):
                         self.log(f"Skipped invalid CQL at {index_to_column_letter(column)}{row + 1}: {cql}")
                         continue
-                    tasks.append(QueryTask(row, column, cql))
+                    tasks.append(QueryTask(
+                        row, column, cql, input_value=cql,
+                        source_values=dataframe.iloc[row].tolist(),
+                    ))
             return dataframe, tasks
 
         if cfg.word_source == "spreadsheet":
-            source = pd.read_excel(cfg.input_file, header=None)
+            source = pd.read_excel(cfg.input_file, header=None).astype(object)
             if cfg.word_column >= len(source.columns):
                 raise ValueError("The selected word column is outside the spreadsheet.")
             end_row = min(cfg.end_row or len(source), len(source))
-            values = source.iloc[cfg.start_row - 1:end_row, cfg.word_column].tolist()
-            words = [str(value).strip() for value in values if not pd.isna(value) and str(value).strip()]
+            selected_rows = []
+            for source_row in range(cfg.start_row - 1, end_row):
+                value = source.iat[source_row, cfg.word_column]
+                if not pd.isna(value) and str(value).strip():
+                    selected_rows.append((source_row, str(value).strip(), source.iloc[source_row].tolist()))
+            words = [item[1] for item in selected_rows]
         else:
             words = [item.strip() for item in re.split(r"[,;\n]+", cfg.words_text) if item.strip()]
+            selected_rows = [(index, word, [word]) for index, word in enumerate(words)]
 
         if not words:
             raise ValueError("No words or lemmas were supplied.")
@@ -542,7 +619,7 @@ class QueryWorker(threading.Thread):
 
         dataframe = pd.DataFrame([["INPUT", *cfg.templates]], dtype=object)
         tasks = []
-        for word in words:
+        for source_row, word, source_values in selected_rows:
             row = len(dataframe)
             queries = [generate_cql(template, word) for template in cfg.templates]
             dataframe.loc[row] = [word, *queries]
@@ -550,7 +627,11 @@ class QueryWorker(threading.Thread):
                 zip(cfg.templates, queries), start=1
             ):
                 tasks.append(
-                    QueryTask(row, offset, cql, input_value=word, template=template)
+                    QueryTask(
+                        source_row if cfg.output_mode == "concordance" else row,
+                        offset, cql, input_value=word, template=template,
+                        source_values=source_values,
+                    )
                 )
         return dataframe, tasks
 
@@ -570,6 +651,36 @@ class QueryWorker(threading.Thread):
 
     def save(self, dataframe: pd.DataFrame) -> None:
         self.config.output_file.parent.mkdir(parents=True, exist_ok=True)
+
+        if self.config.output_mode == "concordance":
+            information = [
+                ("Application", f"Corpus Querier — {self.config.provider_name} {APP_VERSION}"),
+                ("Corpus", self.config.corpus),
+                ("Retrieval type", "Concordance sample"),
+                ("Input selection", self.config.input_selection),
+                ("Target eligible items", self.config.target_items or "all"),
+                ("Random seed", self.config.random_seed),
+                ("Lines per item", self.config.lines_per_item),
+                ("Minimum hits", self.config.minimum_hits),
+                ("Sparse-item policy", self.config.sparse_policy),
+                ("Context size", self.config.context_size),
+                ("Started", self.run_started_at.isoformat(timespec="seconds")),
+                ("Last saved", datetime.now().astimezone().isoformat(timespec="seconds")),
+            ]
+            with pd.ExcelWriter(self.config.output_file, engine="openpyxl") as writer:
+                pd.DataFrame(self.concordance_records).to_excel(
+                    writer, sheet_name="Concordance Lines", index=False
+                )
+                pd.DataFrame(self.query_records).to_excel(
+                    writer, sheet_name="Item Summary", index=False
+                )
+                pd.DataFrame(information, columns=["SETTING", "VALUE"]).to_excel(
+                    writer, sheet_name="Run Information", index=False
+                )
+                for sheet in writer.sheets.values():
+                    self._style_worksheet(sheet)
+            self.log(f"Saved concordance workbook: {self.config.output_file}")
+            return
 
         # Total-frequency mode intentionally preserves the original workbook
         # layout and replaces each processed CQL cell with its hit count.
@@ -635,6 +746,143 @@ class QueryWorker(threading.Thread):
 
         self.log(f"Saved structured workbook: {self.config.output_file}")
 
+    def _restore_concordance_checkpoint(self) -> set[str]:
+        path = self.config.output_file
+        if not path.exists():
+            return set()
+        try:
+            information = pd.read_excel(path, sheet_name="Run Information")
+            saved = dict(zip(information["SETTING"], information["VALUE"]))
+            expected = {
+                "Corpus": self.config.corpus,
+                "Random seed": self.config.random_seed,
+                "Lines per item": self.config.lines_per_item,
+                "Minimum hits": self.config.minimum_hits,
+            }
+            mismatches = [
+                name for name, value in expected.items()
+                if str(saved.get(name)) != str(value)
+            ]
+            if mismatches:
+                raise ValueError(
+                    "Existing concordance checkpoint uses different settings: "
+                    + ", ".join(mismatches)
+                )
+            summary = pd.read_excel(path, sheet_name="Item Summary").astype(object)
+            lines = pd.read_excel(path, sheet_name="Concordance Lines").astype(object)
+            self.query_records = summary.where(pd.notna(summary), None).to_dict("records")
+            self.concordance_records = lines.where(pd.notna(lines), None).to_dict("records")
+            completed = {str(row["QUERY ID"]) for row in self.query_records}
+            self.log(f"Resuming concordance run: {len(completed):,} attempted items restored.")
+            return completed
+        except ValueError:
+            raise
+        except Exception as error:
+            raise ValueError(
+                "The selected output file exists but is not a valid matching "
+                "concordance checkpoint. Choose a new output file."
+            ) from error
+
+    def _run_concordance(self, dataframe: pd.DataFrame, tasks: list[QueryTask], started: float) -> None:
+        cfg = self.config
+        if cfg.mode == "generated" and len(cfg.templates) != 1:
+            raise ValueError("Concordance sampling currently requires exactly one CQL template.")
+        settings = SamplingSettings(
+            cfg.input_selection, cfg.target_items, cfg.random_seed,
+            cfg.lines_per_item, cfg.minimum_hits, cfg.sparse_policy,
+            cfg.context_size,
+        )
+        settings.validate(len(tasks))
+        candidates = ordered_candidates(tasks, settings)
+        target = cfg.target_items if cfg.input_selection == "random" else len(candidates)
+        restored = self._restore_concordance_checkpoint()
+        accepted = sum(
+            row.get("STATUS") in ACCEPTED_STATUSES
+            for row in self.query_records
+        )
+        attempted = len(restored)
+        failures = sum(row.get("STATUS") == "ERROR" for row in self.query_records)
+        failure_guard = ConsecutiveFailureGuard()
+        self.emit("started", total=target)
+        self.log(
+            f"Concordance sampling: target {target:,} item(s), "
+            f"{cfg.lines_per_item:,} random line(s) per item, seed {cfg.random_seed}."
+        )
+        for task in candidates:
+            if cfg.input_selection == "random" and accepted >= target:
+                break
+            query_id = f"R{task.row + 1:06d}C{task.column + 1:03d}"
+            if query_id in restored:
+                continue
+            self._require_running()
+            attempted += 1
+            cell = f"{index_to_column_letter(task.column)}{task.row + 1}"
+            self.emit("current", position=min(accepted + 1, target), cell=cell, cql=task.cql)
+            self.log(f"\nCandidate {attempted:,}: {task.input_value}\nRunning query: {task.cql}")
+            status = "ERROR"
+            error = ""
+            total_hits: int | None = None
+            saved_lines = 0
+            duration = 0.0
+            try:
+                count = self.fetch_result(task.cql)
+                total_hits = int(count.total_hits or 0)
+                duration += count.duration
+                if total_hits == 0:
+                    status = "ZERO HITS"
+                    failure_guard.record_success()
+                elif total_hits < cfg.minimum_hits and cfg.sparse_policy != "keep":
+                    status = "REPLACED SPARSE" if cfg.input_selection == "random" else "EXCLUDED SPARSE"
+                    failure_guard.record_success()
+                else:
+                    wanted = min(cfg.lines_per_item, total_hits)
+                    sample = self.fetch_concordance(task.cql, wanted)
+                    duration += sample.duration
+                    source = {
+                        f"SOURCE {index_to_column_letter(index)}": value
+                        for index, value in enumerate(task.source_values or [task.input_value])
+                    }
+                    for rank, line in enumerate(sample.lines, start=1):
+                        self.concordance_records.append({
+                            **source, "QUERY ID": query_id,
+                            "INPUT ROW": task.row + 1, "ITEM": task.input_value,
+                            "CQL": task.cql, "TOTAL HITS": total_hits,
+                            "SAMPLE RANK": rank, **line,
+                        })
+                    saved_lines = len(sample.lines)
+                    status = "ACCEPTED" if total_hits >= cfg.minimum_hits else "RETAINED SPARSE"
+                    accepted += 1
+                    failure_guard.record_success()
+            except InterruptedError:
+                break
+            except QueryError as exception:
+                error = str(exception)
+                failures += 1
+                pause_due = failure_guard.record_failure()
+            else:
+                pause_due = False
+            self.query_records.append({
+                "QUERY ID": query_id, "INPUT ROW": task.row + 1,
+                "ITEM": task.input_value, "TEMPLATE": task.template,
+                "CQL": task.cql, "TOTAL HITS": total_hits,
+                "REQUESTED LINES": cfg.lines_per_item,
+                "SAVED LINES": saved_lines, "STATUS": status,
+                "DURATION (S)": round(duration, 3), "ERROR": error,
+            })
+            self.save(dataframe)
+            if pause_due and not self._automatic_pause():
+                break
+            elapsed = time.monotonic() - started
+            self.emit("progress", completed=accepted, failed=failures,
+                      processed=min(accepted, target), total=target,
+                      elapsed=elapsed, eta=None)
+            if task is not candidates[-1]:
+                self._wait(cfg.delay)
+        self.save(dataframe)
+        self.emit("finished", stopped=self.stop_event.is_set(), completed=accepted,
+                  failed=failures, elapsed=time.monotonic() - started,
+                  output=str(cfg.output_file))
+
     def run(self) -> None:
         started = time.monotonic()
         completed = failed = 0
@@ -645,6 +893,9 @@ class QueryWorker(threading.Thread):
             total = len(tasks)
             if not total:
                 raise ValueError("No valid CQL queries were found.")
+            if self.config.output_mode == "concordance":
+                self._run_concordance(dataframe, tasks, started)
+                return
             self.emit("started", total=total)
             self.log(f"Prepared {total:,} queries for corpus '{self.config.corpus}'.")
             rate_snapshot = self.rate_limiter.inspect()
@@ -816,6 +1067,7 @@ class CorpusQuerierNoSketchApp(ctk.CTk):
         self.total = 0
         self.output_mode = ctk.StringVar(value="Total frequency")
         self.form_option_widgets = []
+        self.sampling_option_widgets = []
 
         self.grid_columnconfigure(0, weight=0)
         self.grid_columnconfigure(1, weight=1)
@@ -887,7 +1139,7 @@ class CorpusQuerierNoSketchApp(ctk.CTk):
             width=225,
         )
         self.output_menu.pack(side="right", padx=(10, 14))
-        ctk.CTkLabel(header, text="Output").pack(side="right")
+        ctk.CTkLabel(header, text="Retrieval type").pack(side="right")
 
         if self.requires_api_key:
             self._build_authentication(main, row=1)
@@ -1100,7 +1352,14 @@ class CorpusQuerierNoSketchApp(ctk.CTk):
             "limit_hour": ctk.StringVar(value=str(DEFAULT_REQUESTS_PER_HOUR)),
             "limit_day": ctk.StringVar(value=str(DEFAULT_REQUESTS_PER_DAY)),
             "min_frequency": ctk.StringVar(value=str(DEFAULT_MIN_FORM_FREQUENCY)),
-            "case_sensitive": ctk.BooleanVar(value=True)}
+            "case_sensitive": ctk.BooleanVar(value=True),
+            "input_selection": ctk.StringVar(value="all"),
+            "target_items": ctk.StringVar(value="100"),
+            "seed": ctk.StringVar(value="1"),
+            "lines_per_item": ctk.StringVar(value="1"),
+            "minimum_hits": ctk.StringVar(value="1"),
+            "sparse_policy": ctk.StringVar(value="keep"),
+            "context_size": ctk.StringVar(value="40")}
         setattr(self, f"{prefix}_advanced", variables)
         for i, (label, key) in enumerate([("Delay (s)", "delay"), ("Timeout (s)", "timeout"),
                                            ("Attempts/query", "attempts"), ("Save every", "save")]):
@@ -1163,12 +1422,39 @@ class CorpusQuerierNoSketchApp(ctk.CTk):
             sticky="w",
         )
         self.form_option_widgets.extend([min_frequency_entry, case_switch])
+        sampling_labels = [
+            ("Input rows", "input_selection", ["all", "random"]),
+            ("Target items", "target_items", None),
+            ("Random seed", "seed", None),
+            ("Lines/item", "lines_per_item", None),
+            ("Minimum hits", "minimum_hits", None),
+            ("Sparse items", "sparse_policy", ["keep", "replace", "exclude"]),
+            ("Context", "context_size", None),
+        ]
+        for index, (label, key, values) in enumerate(sampling_labels):
+            option_row = 3 + index // 4
+            slot = index % 4
+            column = slot * 2
+            ctk.CTkLabel(frame, text=label, text_color=("#526070", "#94A3B8")).grid(
+                row=option_row, column=column,
+                padx=(0 if slot == 0 else 10, 5), pady=(10, 0)
+            )
+            widget = (
+                ctk.CTkOptionMenu(frame, variable=variables[key], values=values, width=95)
+                if values else ctk.CTkEntry(frame, textvariable=variables[key], width=62)
+            )
+            widget.grid(row=option_row, column=column + 1, pady=(10, 0))
+            self.sampling_option_widgets.append(widget)
         self._output_mode_changed(self.output_mode.get())
 
     def _output_mode_changed(self, value: str) -> None:
-        state = "disabled" if OUTPUT_MODES.get(value) == "total" else "normal"
+        mode = OUTPUT_MODES.get(value)
+        state = "normal" if mode in {"forms", "forms_frequencies", "total_forms_frequencies"} else "disabled"
         for widget in self.form_option_widgets:
             widget.configure(state=state)
+        sample_state = "normal" if mode == "concordance" else "disabled"
+        for widget in self.sampling_option_widgets:
+            widget.configure(state=sample_state)
 
     def _source_changed(self, value: str) -> None:
         if value == "Spreadsheet":
@@ -1256,6 +1542,30 @@ class CorpusQuerierNoSketchApp(ctk.CTk):
             ),
             self.allow_rate_limit_manual_override,
         )
+        sampling_kwargs = {}
+        if output_mode == "concordance":
+            try:
+                seed = int(advanced["seed"].get().strip())
+            except ValueError as error:
+                raise ValueError("Random seed must be an integer.") from error
+            selection = advanced["input_selection"].get()
+            sampling_kwargs = {
+                "input_selection": selection,
+                "target_items": self._number(
+                    advanced["target_items"].get(), "Target items", True
+                ) if selection == "random" else None,
+                "random_seed": seed,
+                "lines_per_item": self._number(
+                    advanced["lines_per_item"].get(), "Lines per item", True
+                ),
+                "minimum_hits": self._number(
+                    advanced["minimum_hits"].get(), "Minimum hits", True
+                ),
+                "sparse_policy": advanced["sparse_policy"].get(),
+                "context_size": self._number(
+                    advanced["context_size"].get(), "Context size", True
+                ),
+            }
         if generated:
             input_text = self.generated_input.get().strip().strip('"')
             input_file = Path(input_text) if self.word_source.get() == "spreadsheet" else None
@@ -1264,6 +1574,10 @@ class CorpusQuerierNoSketchApp(ctk.CTk):
             templates = [line.strip() for line in self.templates_box.get("1.0", "end").splitlines() if line.strip()]
             bad = [template for template in templates if not PLACEHOLDER_RE.search(template)]
             if bad: raise ValueError("Every template must contain {WORD} or {LEMMA}.")
+            if output_mode == "concordance" and len(templates) != 1:
+                raise ValueError(
+                    "Concordance sampling currently requires exactly one CQL template."
+                )
             start = self._number(self.generated_start.get(), "Start row", True) if self.word_source.get() == "spreadsheet" else 1
             end = self._number(self.generated_end.get(), "End row", True, True) if self.word_source.get() == "spreadsheet" else None
             return JobConfig("generated", input_file, output, corpus, [], start, end,
@@ -1272,7 +1586,7 @@ class CorpusQuerierNoSketchApp(ctk.CTk):
                              delay, timeout, attempts, save_interval,
                              self._number(advanced["min_frequency"].get(), "Minimum attestations", True),
                              advanced["case_sensitive"].get(), output_mode,
-                             *provider_settings)
+                             *provider_settings, **sampling_kwargs)
         input_text = self.existing_input.get().strip().strip('"')
         input_file = Path(input_text)
         if not input_text or not input_file.exists(): raise ValueError("Choose a valid input Excel file.")
@@ -1282,7 +1596,7 @@ class CorpusQuerierNoSketchApp(ctk.CTk):
                          timeout, attempts, save_interval,
                          self._number(advanced["min_frequency"].get(), "Minimum attestations", True),
                          advanced["case_sensitive"].get(), output_mode,
-                         *provider_settings)
+                         *provider_settings, **sampling_kwargs)
 
     def _start(self) -> None:
         try: config = self._collect_config()
