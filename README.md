@@ -85,6 +85,21 @@ Example:
 - the same retry, progress, periodic-save and spreadsheet workflows as the
   NoSketch Engine module.
 
+### Concordance sampling (Sketch Engine and NoSketch Engine)
+
+Choose **Concordance sample** under **Retrieval type** to build an annotation
+dataset from one CQL template. Input rows can be processed exhaustively or
+pre-shuffled with a saved random seed until a requested number of eligible
+items is reached. Configure random lines per item, minimum hits, context size,
+and whether sparse items are retained, excluded, or replaced.
+
+The workbook contains **Concordance Lines**, **Item Summary**, and
+**Run Information** sheets. It preserves the original input-row values,
+the generated CQL, total hits, KWIC context, corpus reference, token number,
+seed, replacements, zero-hit results, and API errors. Existing matching
+workbooks act as checkpoints; a resumed run reuses the already selected lines
+instead of requesting a different server-generated sample.
+
 The default Sketch Engine request limits follow its published
 [Fair Use Policy](https://www.sketchengine.eu/fair-use-policy/): 100 requests
 in any rolling 60 seconds, 900 in any rolling 60 minutes and 2,000 in any
