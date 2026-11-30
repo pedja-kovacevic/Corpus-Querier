@@ -1,7 +1,7 @@
-# Corpus Querier 3.3
+# Corpus Querier 3.4
 
 Corpus Querier is an independent, cross-platform desktop application for
-reproducible batch corpus research. Version 3.3 combines NoSketch Engine,
+reproducible batch corpus research. Version 3.4 combines NoSketch Engine,
 the official Sketch Engine API, and the Russian National Corpus public API in
 one interface.
 
@@ -19,7 +19,7 @@ and download the package for your system:
 | Platform | Download |
 |---|---|
 | Windows | `Corpus-Querier-Setup.exe` |
-| Linux (Debian/Ubuntu/MX Linux) | `corpus-querier_3.3.1_amd64.deb` |
+| Linux (Debian/Ubuntu/MX Linux) | `corpus-querier_3.4.0_amd64.deb` |
 | Linux portable | `Corpus-Querier-x86_64.AppImage` |
 | macOS Apple Silicon | `Corpus-Querier-macOS-arm64.dmg` |
 | macOS Intel | `Corpus-Querier-macOS-x86_64.dmg` |
@@ -27,7 +27,7 @@ and download the package for your system:
 The installers contain the application and its Python dependencies. End users
 do not need Python, PowerShell, Visual Studio Code or a terminal.
 
-## What version 3.3 contains
+## What version 3.4 contains
 
 ### Shared capabilities
 
@@ -53,7 +53,7 @@ do not need Python, PowerShell, Visual Studio Code or a terminal.
   available;
 - Windows, Linux and macOS packaging.
 
-Version 3.3 uses a shared visual identity on every platform: a stylized data
+Version 3.4 uses a shared visual identity on every platform: a stylized data
 bird pecking a highlighted point from a corpus surface. The larger in-app bird
 animates only while a query run is active, and the contact point lights briefly
 at each peck.
@@ -84,6 +84,21 @@ Example:
 - exact total frequencies and available form-frequency output;
 - the same retry, progress, periodic-save and spreadsheet workflows as the
   NoSketch Engine module.
+
+### Concordance sampling (Sketch Engine and NoSketch Engine)
+
+Choose **Concordance sample** under **Retrieval type** to build an annotation
+dataset from one CQL template. Input rows can be processed exhaustively or
+pre-shuffled with a saved random seed until a requested number of eligible
+items is reached. Configure random lines per item, minimum hits, context size,
+and whether sparse items are retained, excluded, or replaced.
+
+The workbook contains **Concordance Lines**, **Item Summary**, and
+**Run Information** sheets. It preserves the original input-row values,
+the generated CQL, total hits, KWIC context, corpus reference, token number,
+seed, replacements, zero-hit results, and API errors. Existing matching
+workbooks act as checkpoints; a resumed run reuses the already selected lines
+instead of requesting a different server-generated sample.
 
 The default Sketch Engine request limits follow its published
 [Fair Use Policy](https://www.sketchengine.eu/fair-use-policy/): 100 requests
@@ -228,7 +243,7 @@ is sufficient once the shared source build has passed automated tests.
 
 The GitHub Actions workflows can be run manually against a development branch.
 They upload installable artifacts without publishing a release. Versioned
-packages are attached automatically when a release tag such as `v3.3.1` is
+packages are attached automatically when a release tag such as `v3.4.0` is
 pushed.
 
 ## Service independence and acknowledgment
