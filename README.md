@@ -1,7 +1,7 @@
-# Corpus Querier 3.4
+# Corpus Querier 3.5
 
 Corpus Querier is an independent, cross-platform desktop application for
-reproducible batch corpus research. Version 3.4 combines NoSketch Engine,
+reproducible batch corpus research. Version 3.5 combines NoSketch Engine,
 the official Sketch Engine API, and the Russian National Corpus public API in
 one interface.
 
@@ -19,7 +19,7 @@ and download the package for your system:
 | Platform | Download |
 |---|---|
 | Windows | `Corpus-Querier-Setup.exe` |
-| Linux (Debian/Ubuntu/MX Linux) | `corpus-querier_3.4.0_amd64.deb` |
+| Linux (Debian/Ubuntu/MX Linux) | `corpus-querier_3.5.0_amd64.deb` |
 | Linux portable | `Corpus-Querier-x86_64.AppImage` |
 | macOS Apple Silicon | `Corpus-Querier-macOS-arm64.dmg` |
 | macOS Intel | `Corpus-Querier-macOS-x86_64.dmg` |
@@ -27,7 +27,7 @@ and download the package for your system:
 The installers contain the application and its Python dependencies. End users
 do not need Python, PowerShell, Visual Studio Code or a terminal.
 
-## What version 3.4 contains
+## What version 3.5 contains
 
 ### Shared capabilities
 
@@ -58,7 +58,7 @@ do not need Python, PowerShell, Visual Studio Code or a terminal.
   available;
 - Windows, Linux and macOS packaging.
 
-Version 3.4 uses a shared visual identity on every platform: a stylized data
+Version 3.5 uses a shared visual identity on every platform: a stylized data
 bird pecking a highlighted point from a corpus surface. The larger in-app bird
 animates only while a query run is active, and the contact point lights briefly
 at each peck.
@@ -267,7 +267,7 @@ is sufficient once the shared source build has passed automated tests.
 
 The GitHub Actions workflows can be run manually against a development branch.
 They upload installable artifacts without publishing a release. Versioned
-packages are attached automatically when a release tag such as `v3.4.0` is
+packages are attached automatically when a release tag such as `v3.5.0` is
 pushed.
 
 ## Service independence and acknowledgment
