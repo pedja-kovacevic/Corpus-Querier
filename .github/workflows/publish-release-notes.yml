@@ -28,6 +28,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
         run: |
+          if [ -z "$VERSION" ]; then VERSION="3.5.0"; fi
           NOTES_FILE="RELEASE_NOTES_${VERSION}.md"
           test -f "$NOTES_FILE"
           gh release edit "v${VERSION}" \
