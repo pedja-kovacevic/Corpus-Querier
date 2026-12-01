@@ -16,6 +16,7 @@ import pandas as pd
 import requests
 
 from app_identity import APP_VERSION, PeckingBird, apply_window_icon
+from input_selection import select_input_items
 from run_control import RunControl
 from rnc_cql_translator import TranslationError, translate_cql
 from rnc_provider import (
@@ -184,6 +185,9 @@ class JobConfig:
     output_mode: str
     ignore_case: bool
     minimum_form_frequency: int
+    input_selection: str = "all"
+    target_items: int | None = None
+    random_seed: int = 1
 
 
 class QueryWorker(threading.Thread):
@@ -428,6 +432,21 @@ class QueryWorker(threading.Thread):
                     f"Reconstructed and queued {recovered_error_cells:,} previous "
                     "ERROR cells from the workbook's templates and input column."
                 )
+            if cfg.input_selection == "random":
+                candidate_rows = sorted({row for row, _, _ in tasks})
+                selected_rows = set(select_input_items(
+                    candidate_rows,
+                    selection=cfg.input_selection,
+                    sample_size=cfg.target_items,
+                    random_seed=cfg.random_seed,
+                ))
+                tasks = [task for task in tasks if task[0] in selected_rows]
+                self.log(
+                    f"Randomly selected {len(selected_rows):,} of "
+                    f"{len(candidate_rows):,} eligible spreadsheet rows "
+                    f"(seed {cfg.random_seed}). All selected query columns "
+                    "will be processed for each row."
+                )
             return dataframe, tasks
 
         if cfg.word_source == "spreadsheet":
@@ -445,6 +464,20 @@ class QueryWorker(threading.Thread):
         if not cfg.templates:
             raise ValueError("Enter at least one query template.")
 
+        if cfg.input_selection == "random":
+            candidate_count = len(words)
+            words = select_input_items(
+                words,
+                selection=cfg.input_selection,
+                sample_size=cfg.target_items,
+                random_seed=cfg.random_seed,
+            )
+            self.log(
+                f"Randomly selected {len(words):,} of {candidate_count:,} "
+                f"input items (seed {cfg.random_seed}). Every query template "
+                "will be generated for each selected item."
+            )
+
         dataframe = pd.DataFrame([["INPUT", *cfg.templates]], dtype=object)
         tasks = []
         for word in words:
@@ -460,6 +493,16 @@ class QueryWorker(threading.Thread):
         self.config.output_file.parent.mkdir(parents=True, exist_ok=True)
         with pd.ExcelWriter(self.config.output_file, engine="openpyxl") as writer:
             dataframe.to_excel(writer, sheet_name="Results", index=False, header=False)
+            pd.DataFrame(
+                [
+                    ("Application", f"{APP_NAME} {APP_VERSION}"),
+                    ("Corpus", self.config.corpus),
+                    ("Input selection", self.config.input_selection),
+                    ("Random sample size", self.config.target_items or "all"),
+                    ("Random seed", self.config.random_seed),
+                ],
+                columns=["SETTING", "VALUE"],
+            ).to_excel(writer, sheet_name="Run Information", index=False)
             if self.config.output_mode != "Exact total frequency":
                 form_columns = [
                     "source_cell", "query", "exact_total", "form",
@@ -923,6 +966,9 @@ class CorpusQuerierRNCApp(ctk.CTk):
         variables = {
             "delay": ctk.StringVar(value="5"), "timeout": ctk.StringVar(value="60"),
             "attempts": ctk.StringVar(value="2"), "save": ctk.StringVar(value="25"),
+            "input_selection": ctk.StringVar(value="all"),
+            "target_items": ctk.StringVar(value="100"),
+            "seed": ctk.StringVar(value="1"),
         }
         setattr(self, f"{prefix}_advanced", variables)
         for i, (label, key) in enumerate([
@@ -932,6 +978,29 @@ class CorpusQuerierRNCApp(ctk.CTk):
             ctk.CTkLabel(frame, text=label, text_color=("#526070", "#94A3B8")).grid(
                 row=0, column=i * 2, padx=(0 if i == 0 else 14, 6))
             ctk.CTkEntry(frame, textvariable=variables[key], width=65).grid(row=0, column=i * 2 + 1)
+        for i, (label, key, values) in enumerate([
+            ("Input selection", "input_selection", ["all", "random"]),
+            ("Sample size", "target_items", None),
+            ("Random seed", "seed", None),
+        ]):
+            ctk.CTkLabel(
+                frame,
+                text=label,
+                text_color=("#526070", "#94A3B8"),
+            ).grid(
+                row=1, column=i * 2,
+                padx=(0 if i == 0 else 14, 6), pady=(10, 0),
+            )
+            widget = (
+                ctk.CTkOptionMenu(
+                    frame, variable=variables[key], values=values, width=95
+                )
+                if values
+                else ctk.CTkEntry(
+                    frame, textvariable=variables[key], width=72
+                )
+            )
+            widget.grid(row=1, column=i * 2 + 1, pady=(10, 0))
 
     def _add_built_template(self) -> None:
         field_map = {
@@ -1072,6 +1141,18 @@ class CorpusQuerierRNCApp(ctk.CTk):
             self._number(advanced["attempts"].get(), "Attempts", True),
             self._number(advanced["save"].get(), "Save interval", True),
         )
+        try:
+            random_seed = int(advanced["seed"].get().strip())
+        except ValueError as error:
+            raise ValueError("Random seed must be an integer.") from error
+        input_selection = advanced["input_selection"].get()
+        selection_settings = (
+            input_selection,
+            self._number(
+                advanced["target_items"].get(), "Sample size", True
+            ) if input_selection == "random" else None,
+            random_seed,
+        )
         output_settings = (
             self._collect_subcorpus(),
             self.output_mode.get(),
@@ -1096,7 +1177,7 @@ class CorpusQuerierRNCApp(ctk.CTk):
             return JobConfig("generated", token, input_file, output, corpus, [], start, end,
                              self.words_box.get("1.0", "end"), self.word_source.get(),
                              column_letter_to_index(self.word_column.get()), templates,
-                             *common, *output_settings)
+                             *common, *output_settings, *selection_settings)
 
         input_text = self.existing_input.get().strip().strip('"')
         input_file = Path(input_text)
@@ -1108,6 +1189,7 @@ class CorpusQuerierRNCApp(ctk.CTk):
             self._number(self.existing_start.get(), "Start row", True),
             self._number(self.existing_end.get(), "End row", True, True),
             "", "spreadsheet", 0, [], *common, *output_settings,
+            *selection_settings,
         )
 
     def _start(self) -> None:

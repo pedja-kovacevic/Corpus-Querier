@@ -34,6 +34,11 @@ do not need Python, PowerShell, Visual Studio Code or a terminal.
 - existing-query Excel spreadsheets;
 - automatic query generation from typed items or an Excel column;
 - reusable `{LEMMA}` and `{WORD}` templates;
+- optional seeded random input sampling for every provider and retrieval mode;
+  select a sample from the chosen row range or from typed/pasted items before
+  expanding the selected query columns or templates;
+- row-level sampling across multiple measures: a sampled spreadsheet row keeps
+  every selected query column, so all measures use the same items;
 - configurable attempts per query: choose `1` for speed or `2` and above for
   repeated verification;
 - configurable request delay and timeout;
@@ -93,12 +98,31 @@ pre-shuffled with a saved random seed until a requested number of eligible
 items is reached. Configure random lines per item, minimum hits, context size,
 and whether sparse items are retained, excluded, or replaced.
 
-The workbook contains **Concordance Lines**, **Item Summary**, and
-**Run Information** sheets. It preserves the original input-row values,
-the generated CQL, total hits, KWIC context, corpus reference, token number,
-seed, replacements, zero-hit results, and API errors. Existing matching
-workbooks act as checkpoints; a resumed run reuses the already selected lines
-instead of requesting a different server-generated sample.
+The workbook contains **Concordance Lines**, **RAW Technical Data**,
+**Item Summary**, and **Run Information** sheets. **Concordance Lines** uses
+readable surface text in its left context, match and right context columns.
+The amber-labelled **RAW Technical Data** sheet preserves the original
+`word/lemma/tag` token strings for technical inspection. The workbook also
+preserves the original input-row values, generated CQL, total hits, corpus
+reference, token number, seed, replacements, zero-hit results, and API errors.
+Existing matching workbooks act as checkpoints; a resumed run reuses the
+already selected lines instead of requesting a different server-generated
+sample.
+
+### Random input sampling (all providers)
+
+Under **Advanced options**, set **Input selection** to `random`, enter the
+desired **Sample size**, and choose an integer **Random seed**. Sampling is
+performed after applying the selected start/end row range and before expanding
+query columns or templates.
+
+For example, selecting 500 rows from rows 2–10,002 and choosing columns B, C
+and D produces 1,500 queries: the same 500 sampled rows are measured in all
+three columns. The same option works when CQL/RNC queries are generated from
+an Excel column or from items typed or pasted directly into the app. Reusing
+the same inputs, row range, sample size and seed reproduces the selected input
+sample; server-generated concordance lines remain recorded explicitly because
+their randomization is controlled by the corpus server.
 
 The default Sketch Engine request limits follow its published
 [Fair Use Policy](https://www.sketchengine.eu/fair-use-policy/): 100 requests

@@ -8,6 +8,7 @@ the concordance task, which keeps all established workflows isolated.
 from __future__ import annotations
 
 import random
+import re
 from dataclasses import dataclass
 from typing import Any, Iterable, TypeVar
 
@@ -53,18 +54,66 @@ def ordered_candidates(items: Iterable[T], settings: SamplingSettings) -> list[T
     return result
 
 
-def segment_text(segments: object) -> str:
+def _segment_values(segments: object) -> list[str]:
     if not isinstance(segments, list):
-        return str(segments or "")
-    parts: list[str] = []
+        return [str(segments or "")]
+    values: list[str] = []
     for segment in segments:
         value: Any = segment
         if isinstance(segment, dict):
             value = segment.get("str", segment.get("n", ""))
         if isinstance(value, list):
             value = "".join(str(item) for item in value)
-        parts.append(str(value or ""))
-    return "".join(parts).strip()
+        values.append(str(value or ""))
+    return values
+
+
+def segment_text(segments: object) -> str:
+    """Return the server's original annotated token string unchanged."""
+
+    return "".join(_segment_values(segments)).strip()
+
+
+def _surface_fragment(fragment: str) -> str:
+    """Remove trailing lemma/tag fields while preserving original spacing.
+
+    Bonito commonly serializes a token as ``word/lemma/tag``.  Splitting from
+    the right is important because a surface form can itself contain a slash
+    (for example, a URL).  Punctuation tokens such as ``://Z`` are handled as
+    ``word=':'``, an empty lemma and ``tag='Z'``.
+    """
+
+    pieces: list[str] = []
+    for piece in re.split(r"(\s+)", fragment):
+        if not piece or piece.isspace():
+            pieces.append(piece)
+            continue
+        # Some servers concatenate punctuation tokens to the preceding word,
+        # e.g. ``mišlju/misao/Ncfsi://Z``. Peel those unambiguous
+        # ``punctuation//tag`` suffixes before parsing the lexical token.
+        punctuation: list[str] = []
+        lexical = piece
+        while True:
+            match = re.search(
+                r"([^/\w\s]+)//([A-Za-z][A-Za-z0-9_.-]*)$",
+                lexical,
+            )
+            if not match:
+                break
+            punctuation.insert(0, match.group(1))
+            lexical = lexical[:match.start()]
+        fields = lexical.rsplit("/", 2)
+        surface = fields[0] if len(fields) == 3 else lexical
+        pieces.append(surface + "".join(punctuation))
+    return "".join(pieces)
+
+
+def surface_segment_text(segments: object) -> str:
+    """Return readable surface text while retaining server token spacing."""
+
+    return "".join(
+        _surface_fragment(value) for value in _segment_values(segments)
+    ).strip()
 
 
 def normalize_lines(data: dict, requested: int) -> list[dict]:
@@ -85,10 +134,16 @@ def normalize_lines(data: dict, requested: int) -> list[dict]:
         if key in seen:
             continue
         seen.add(key)
+        raw_left = segment_text(raw.get("Left", []))
+        raw_match = segment_text(raw.get("Kwic", []))
+        raw_right = segment_text(raw.get("Right", []))
         unique.append({
-            "LEFT CONTEXT": segment_text(raw.get("Left", [])),
-            "MATCH": segment_text(raw.get("Kwic", [])),
-            "RIGHT CONTEXT": segment_text(raw.get("Right", [])),
+            "LEFT CONTEXT": surface_segment_text(raw.get("Left", [])),
+            "MATCH": surface_segment_text(raw.get("Kwic", [])),
+            "RIGHT CONTEXT": surface_segment_text(raw.get("Right", [])),
+            "RAW LEFT CONTEXT (word/lemma/tag)": raw_left,
+            "RAW MATCH (word/lemma/tag)": raw_match,
+            "RAW RIGHT CONTEXT (word/lemma/tag)": raw_right,
             "CORPUS REFERENCE": reference,
             "TOKEN NUMBER": toknum,
         })

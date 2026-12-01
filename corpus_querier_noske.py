@@ -6,6 +6,7 @@ import re
 import threading
 import time
 import urllib.parse
+from copy import copy
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -21,7 +22,9 @@ from concordance_sampling import (
     SamplingSettings,
     normalize_lines,
     ordered_candidates,
+    surface_segment_text,
 )
+from input_selection import select_input_items
 from run_control import (
     AUTOMATIC_PAUSE_SECONDS,
     CONSECUTIVE_FAILURE_LIMIT,
@@ -203,6 +206,7 @@ class QueryWorker(threading.Thread):
         self.query_records: list[dict] = []
         self.form_records: list[dict] = []
         self.concordance_records: list[dict] = []
+        self.concordance_technical_records: list[dict] = []
         self.run_started_at = datetime.now().astimezone()
         history_key = config.rate_limit_key or (
             f"{config.provider_name}:"
@@ -595,6 +599,21 @@ class QueryWorker(threading.Thread):
                         row, column, cql, input_value=cql,
                         source_values=dataframe.iloc[row].tolist(),
                     ))
+            if cfg.output_mode != "concordance" and cfg.input_selection == "random":
+                candidate_rows = sorted({task.row for task in tasks})
+                selected_rows = set(select_input_items(
+                    candidate_rows,
+                    selection=cfg.input_selection,
+                    sample_size=cfg.target_items,
+                    random_seed=cfg.random_seed,
+                ))
+                tasks = [task for task in tasks if task.row in selected_rows]
+                self.log(
+                    f"Randomly selected {len(selected_rows):,} of "
+                    f"{len(candidate_rows):,} eligible spreadsheet rows "
+                    f"(seed {cfg.random_seed}). All selected query columns "
+                    "will be processed for each row."
+                )
             return dataframe, tasks
 
         if cfg.word_source == "spreadsheet":
@@ -617,6 +636,21 @@ class QueryWorker(threading.Thread):
         if not cfg.templates:
             raise ValueError("Enter at least one CQL template.")
 
+        if cfg.output_mode != "concordance" and cfg.input_selection == "random":
+            candidate_count = len(selected_rows)
+            selected_rows = select_input_items(
+                selected_rows,
+                selection=cfg.input_selection,
+                sample_size=cfg.target_items,
+                random_seed=cfg.random_seed,
+            )
+            words = [item[1] for item in selected_rows]
+            self.log(
+                f"Randomly selected {len(selected_rows):,} of "
+                f"{candidate_count:,} input items (seed {cfg.random_seed}). "
+                "Every CQL template will be generated for each selected item."
+            )
+
         dataframe = pd.DataFrame([["INPUT", *cfg.templates]], dtype=object)
         tasks = []
         for source_row, word, source_values in selected_rows:
@@ -636,14 +670,20 @@ class QueryWorker(threading.Thread):
         return dataframe, tasks
 
     @staticmethod
-    def _style_worksheet(worksheet) -> None:
+    def _style_worksheet(worksheet, header_color: str = "2563EB") -> None:
         """Apply lightweight formatting to a structured result sheet."""
 
         worksheet.freeze_panes = "A2"
         worksheet.auto_filter.ref = worksheet.dimensions
         for cell in worksheet[1]:
-            cell.font = cell.font.copy(bold=True, color="FFFFFF")
-            cell.fill = cell.fill.copy(fill_type="solid", fgColor="2563EB")
+            font = copy(cell.font)
+            font.bold = True
+            font.color = "FFFFFF"
+            cell.font = font
+            fill = copy(cell.fill)
+            fill.fill_type = "solid"
+            fill.fgColor.rgb = header_color
+            cell.fill = fill
         for column_cells in worksheet.columns:
             values = [str(cell.value or "") for cell in column_cells]
             width = min(max((len(value) for value in values), default=8) + 2, 60)
@@ -664,6 +704,11 @@ class QueryWorker(threading.Thread):
                 ("Minimum hits", self.config.minimum_hits),
                 ("Sparse-item policy", self.config.sparse_policy),
                 ("Context size", self.config.context_size),
+                (
+                    "Technical-data sheet",
+                    "RAW Technical Data contains the original annotated "
+                    "word/lemma/tag tokens",
+                ),
                 ("Started", self.run_started_at.isoformat(timespec="seconds")),
                 ("Last saved", datetime.now().astimezone().isoformat(timespec="seconds")),
             ]
@@ -671,14 +716,22 @@ class QueryWorker(threading.Thread):
                 pd.DataFrame(self.concordance_records).to_excel(
                     writer, sheet_name="Concordance Lines", index=False
                 )
+                pd.DataFrame(self.concordance_technical_records).to_excel(
+                    writer, sheet_name="RAW Technical Data", index=False
+                )
                 pd.DataFrame(self.query_records).to_excel(
                     writer, sheet_name="Item Summary", index=False
                 )
                 pd.DataFrame(information, columns=["SETTING", "VALUE"]).to_excel(
                     writer, sheet_name="Run Information", index=False
                 )
-                for sheet in writer.sheets.values():
-                    self._style_worksheet(sheet)
+                for name, sheet in writer.sheets.items():
+                    self._style_worksheet(
+                        sheet,
+                        header_color="B45309"
+                        if name == "RAW Technical Data"
+                        else "2563EB",
+                    )
             self.log(f"Saved concordance workbook: {self.config.output_file}")
             return
 
@@ -718,6 +771,9 @@ class QueryWorker(threading.Thread):
             ),
             ("Corpus", self.config.corpus),
             ("Output type", output_label),
+            ("Input selection", self.config.input_selection),
+            ("Random sample size", self.config.target_items or "all"),
+            ("Random seed", self.config.random_seed),
             ("Capitalization", "Sensitive" if self.config.case_sensitive else "Ignored and combined"),
             ("Minimum attestations", self.config.min_form_frequency),
             ("Attempts per query", self.config.attempts),
@@ -772,6 +828,29 @@ class QueryWorker(threading.Thread):
             lines = pd.read_excel(path, sheet_name="Concordance Lines").astype(object)
             self.query_records = summary.where(pd.notna(summary), None).to_dict("records")
             self.concordance_records = lines.where(pd.notna(lines), None).to_dict("records")
+            try:
+                technical = pd.read_excel(
+                    path, sheet_name="RAW Technical Data"
+                ).astype(object)
+                self.concordance_technical_records = technical.where(
+                    pd.notna(technical), None
+                ).to_dict("records")
+            except ValueError:
+                # Backward compatibility for checkpoints created before the
+                # readable/technical split.  Their displayed contexts contain
+                # the original annotated token strings.
+                self.concordance_technical_records = []
+                for record in self.concordance_records:
+                    technical_record = dict(record)
+                    for name in ("LEFT CONTEXT", "MATCH", "RIGHT CONTEXT"):
+                        raw_value = str(record.get(name) or "")
+                        technical_record[
+                            f"RAW {name} (word/lemma/tag)"
+                        ] = raw_value
+                        record[name] = surface_segment_text([{"str": raw_value}])
+                    self.concordance_technical_records.append(
+                        technical_record
+                    )
             completed = {str(row["QUERY ID"]) for row in self.query_records}
             self.log(f"Resuming concordance run: {len(completed):,} attempted items restored.")
             return completed
@@ -843,11 +922,27 @@ class QueryWorker(threading.Thread):
                         for index, value in enumerate(task.source_values or [task.input_value])
                     }
                     for rank, line in enumerate(sample.lines, start=1):
-                        self.concordance_records.append({
+                        shared = {
                             **source, "QUERY ID": query_id,
                             "INPUT ROW": task.row + 1, "ITEM": task.input_value,
                             "CQL": task.cql, "TOTAL HITS": total_hits,
-                            "SAMPLE RANK": rank, **line,
+                            "SAMPLE RANK": rank,
+                        }
+                        raw_keys = {
+                            key: value for key, value in line.items()
+                            if key.startswith("RAW ")
+                        }
+                        clean_keys = {
+                            key: value for key, value in line.items()
+                            if not key.startswith("RAW ")
+                        }
+                        self.concordance_records.append({
+                            **shared, **clean_keys,
+                        })
+                        self.concordance_technical_records.append({
+                            **shared, **raw_keys,
+                            "CORPUS REFERENCE": line["CORPUS REFERENCE"],
+                            "TOKEN NUMBER": line["TOKEN NUMBER"],
                         })
                     saved_lines = len(sample.lines)
                     status = "ACCEPTED" if total_hits >= cfg.minimum_hits else "RETAINED SPARSE"
@@ -1067,7 +1162,8 @@ class CorpusQuerierNoSketchApp(ctk.CTk):
         self.total = 0
         self.output_mode = ctk.StringVar(value="Total frequency")
         self.form_option_widgets = []
-        self.sampling_option_widgets = []
+        self.selection_option_widgets = []
+        self.concordance_option_widgets = []
 
         self.grid_columnconfigure(0, weight=0)
         self.grid_columnconfigure(1, weight=1)
@@ -1423,8 +1519,8 @@ class CorpusQuerierNoSketchApp(ctk.CTk):
         )
         self.form_option_widgets.extend([min_frequency_entry, case_switch])
         sampling_labels = [
-            ("Input rows", "input_selection", ["all", "random"]),
-            ("Target items", "target_items", None),
+            ("Input selection", "input_selection", ["all", "random"]),
+            ("Sample size", "target_items", None),
             ("Random seed", "seed", None),
             ("Lines/item", "lines_per_item", None),
             ("Minimum hits", "minimum_hits", None),
@@ -1444,7 +1540,10 @@ class CorpusQuerierNoSketchApp(ctk.CTk):
                 if values else ctk.CTkEntry(frame, textvariable=variables[key], width=62)
             )
             widget.grid(row=option_row, column=column + 1, pady=(10, 0))
-            self.sampling_option_widgets.append(widget)
+            if index < 3:
+                self.selection_option_widgets.append(widget)
+            else:
+                self.concordance_option_widgets.append(widget)
         self._output_mode_changed(self.output_mode.get())
 
     def _output_mode_changed(self, value: str) -> None:
@@ -1452,9 +1551,11 @@ class CorpusQuerierNoSketchApp(ctk.CTk):
         state = "normal" if mode in {"forms", "forms_frequencies", "total_forms_frequencies"} else "disabled"
         for widget in self.form_option_widgets:
             widget.configure(state=state)
-        sample_state = "normal" if mode == "concordance" else "disabled"
-        for widget in self.sampling_option_widgets:
-            widget.configure(state=sample_state)
+        for widget in self.selection_option_widgets:
+            widget.configure(state="normal")
+        concordance_state = "normal" if mode == "concordance" else "disabled"
+        for widget in self.concordance_option_widgets:
+            widget.configure(state=concordance_state)
 
     def _source_changed(self, value: str) -> None:
         if value == "Spreadsheet":
@@ -1542,19 +1643,20 @@ class CorpusQuerierNoSketchApp(ctk.CTk):
             ),
             self.allow_rate_limit_manual_override,
         )
-        sampling_kwargs = {}
+        try:
+            seed = int(advanced["seed"].get().strip())
+        except ValueError as error:
+            raise ValueError("Random seed must be an integer.") from error
+        selection = advanced["input_selection"].get()
+        sampling_kwargs = {
+            "input_selection": selection,
+            "target_items": self._number(
+                advanced["target_items"].get(), "Sample size", True
+            ) if selection == "random" else None,
+            "random_seed": seed,
+        }
         if output_mode == "concordance":
-            try:
-                seed = int(advanced["seed"].get().strip())
-            except ValueError as error:
-                raise ValueError("Random seed must be an integer.") from error
-            selection = advanced["input_selection"].get()
-            sampling_kwargs = {
-                "input_selection": selection,
-                "target_items": self._number(
-                    advanced["target_items"].get(), "Target items", True
-                ) if selection == "random" else None,
-                "random_seed": seed,
+            sampling_kwargs.update({
                 "lines_per_item": self._number(
                     advanced["lines_per_item"].get(), "Lines per item", True
                 ),
@@ -1565,7 +1667,7 @@ class CorpusQuerierNoSketchApp(ctk.CTk):
                 "context_size": self._number(
                     advanced["context_size"].get(), "Context size", True
                 ),
-            }
+            })
         if generated:
             input_text = self.generated_input.get().strip().strip('"')
             input_file = Path(input_text) if self.word_source.get() == "spreadsheet" else None
