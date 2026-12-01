@@ -416,7 +416,7 @@ class RNCClient:
         self.session.headers.update({
             "Authorization": f"Bearer {token}",
             "Accept": "application/json",
-            "User-Agent": "Corpus-Querier-RNC/3.4.0",
+            "User-Agent": "Corpus-Querier-RNC/3.5.0",
         })
 
     def close(self) -> None:
