@@ -7,6 +7,11 @@ on:
         description: Semantic version without the v prefix
         required: true
         default: 3.5.0
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/publish-release-notes.yml"
 
 permissions:
   contents: write

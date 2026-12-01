@@ -67,4 +67,3 @@ jobs:
           files: |
             linux-output/Corpus-Querier-x86_64.AppImage
             linux-output/corpus-querier_*_amd64.deb
-          generate_release_notes: true
