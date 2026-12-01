@@ -1,7 +1,11 @@
 import unittest
 import queue
 import threading
+import tempfile
 from pathlib import Path
+
+import pandas as pd
+from openpyxl import load_workbook
 
 from concordance_sampling import SamplingSettings, normalize_lines, ordered_candidates
 from corpus_querier_noske import JobConfig, QueryWorker
@@ -46,6 +50,58 @@ class ConcordanceSamplingTests(unittest.TestCase):
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["MATCH"], "match")
 
+    def test_annotated_tokens_are_split_into_readable_and_raw_text(self):
+        payload = {"Lines": [{
+            "toknum": 14,
+            "Refs": ["doc2"],
+            "Left": [
+                {"str": "jer/jer/Cs "},
+                {"str": "se/sebe/Px--sa "},
+                {"str": "brane/braniti/Vmr3p "},
+                {"str": "mišlju/misao/Ncfsi"},
+                {"str": "://Z "},
+            ],
+            "Kwic": [{"str": "Biće/biće/Ncnsn"}],
+            "Right": [{"str": " kako/kako/Cs"}],
+        }]}
+        line = normalize_lines(payload, 1)[0]
+        self.assertEqual(line["LEFT CONTEXT"], "jer se brane mišlju:")
+        self.assertEqual(line["MATCH"], "Biće")
+        self.assertEqual(line["RIGHT CONTEXT"], "kako")
+        self.assertEqual(
+            line["RAW LEFT CONTEXT (word/lemma/tag)"],
+            "jer/jer/Cs se/sebe/Px--sa brane/braniti/Vmr3p "
+            "mišlju/misao/Ncfsi://Z",
+        )
+
+    def test_surface_form_with_slashes_is_parsed_from_the_right(self):
+        payload = {"Lines": [{
+            "toknum": 15,
+            "Refs": ["doc3"],
+            "Left": [],
+            "Kwic": [{"str": "and/or/and-or/Cc"}],
+            "Right": [],
+        }]}
+        line = normalize_lines(payload, 1)[0]
+        self.assertEqual(line["MATCH"], "and/or")
+
+    def test_flattened_punctuation_tokens_are_restored(self):
+        payload = {"Lines": [{
+            "toknum": 16,
+            "Refs": ["doc4"],
+            "Left": [{
+                "str": (
+                    "jer/jer/Cs se/sebe/Px--sa brane/braniti/Vmr3p "
+                    "mišlju/misao/Ncfsi://Z"
+                )
+            }],
+            "Kwic": [{"str": "Biće/biće/Ncnsn,//Z"}],
+            "Right": [],
+        }]}
+        line = normalize_lines(payload, 1)[0]
+        self.assertEqual(line["LEFT CONTEXT"], "jer se brane mišlju:")
+        self.assertEqual(line["MATCH"], "Biće,")
+
     def test_random_target_cannot_exceed_pool(self):
         with self.assertRaises(ValueError):
             SamplingSettings(input_selection="random", target_items=4).validate(3)
@@ -64,6 +120,52 @@ class ConcordanceSamplingTests(unittest.TestCase):
         self.assertIn(("q", "r1"), params)
         self.assertIn(("asyn", 0), params)
         self.assertEqual(len(worker.session.calls), 1)
+
+    def test_workbook_separates_readable_and_raw_technical_context(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = sampling_config()
+            config.output_file = Path(directory) / "sample.xlsx"
+            worker = QueryWorker(
+                config, queue.Queue(), threading.Event()
+            )
+            shared = {
+                "QUERY ID": "R000002C002", "INPUT ROW": 2,
+                "ITEM": "run", "CQL": '[lemma="run"]',
+                "TOTAL HITS": 10, "SAMPLE RANK": 1,
+                "CORPUS REFERENCE": "doc", "TOKEN NUMBER": 4,
+            }
+            worker.concordance_records = [{
+                **shared, "LEFT CONTEXT": "people", "MATCH": "run",
+                "RIGHT CONTEXT": "quickly",
+            }]
+            worker.concordance_technical_records = [{
+                **shared,
+                "RAW LEFT CONTEXT (word/lemma/tag)": "people/person/NNS",
+                "RAW MATCH (word/lemma/tag)": "run/run/VV",
+                "RAW RIGHT CONTEXT (word/lemma/tag)": "quickly/quickly/RB",
+            }]
+            worker.query_records = [{"QUERY ID": "R000002C002"}]
+            worker.save(pd.DataFrame())
+            workbook = load_workbook(config.output_file, read_only=False)
+            self.assertIn("Concordance Lines", workbook.sheetnames)
+            self.assertIn("RAW Technical Data", workbook.sheetnames)
+            readable_headers = [
+                cell.value for cell in workbook["Concordance Lines"][1]
+            ]
+            raw_headers = [
+                cell.value for cell in workbook["RAW Technical Data"][1]
+            ]
+            self.assertNotIn(
+                "RAW LEFT CONTEXT (word/lemma/tag)", readable_headers
+            )
+            self.assertIn(
+                "RAW LEFT CONTEXT (word/lemma/tag)", raw_headers
+            )
+            self.assertEqual(
+                workbook["RAW Technical Data"]["A1"].fill.fgColor.rgb[-6:],
+                "B45309",
+            )
+            worker.session.close()
 
 
 if __name__ == "__main__":
